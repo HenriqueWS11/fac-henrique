@@ -112,7 +112,7 @@ class ImpedanceIVUAnalysis:
         """
         for idx in ivu_indices:
             model[idx].pass_method = 'str_mpole_symplectic4_pass'
-            model[idx].vkick_polynom = vkick
+            model[idx].vkick_polynom = vkick / len(ivu_indices)
 
     @staticmethod
     def _calc_ivu_respmat(delta_vkick=5e-6, id_name='IVU18_SI08'):
@@ -855,7 +855,7 @@ class ImpedanceIVUAnalysis:
         """Create a table with the measurement configurations.
 
         Args:
-            gap_key (str): Dictionary key containing the desired IVU gap.
+            gap_key (str): Dictionary key for the desired IVU gap.
 
         Returns:
             config_table (pandas.DataFrame): Table with one row per
@@ -1235,6 +1235,104 @@ class ImpedanceIVUAnalysis:
 
         return stats_norm
 
+    def plot_currents_vs_acquisition(self, cfgs=None, axes=None):
+        """Plot both mean bunch currents versus acquisition index.
+
+        Args:
+            cfgs (int or sequence of int, optional): Configuration indices.
+                If None, all configurations are plotted.
+            axes (sequence of matplotlib.axes.Axes, optional): Two axes
+                in which to draw. If None, a new figure is created.
+
+        Returns:
+            fig (matplotlib.figure.Figure): Plot figure.
+            axes (numpy.ndarray): Axes for bunches 1 and 2, respectively.
+
+        Raises:
+            RuntimeError: If measurement data have not been prepared.
+            IndexError: If a configuration index is outside the valid range.
+        """
+        if self.config_table is None:
+            raise RuntimeError(
+                'Prepare data before plotting bunch currents.'
+            )
+
+        n_configs = len(self.data)
+
+        if cfgs is None:
+            cfgs = range(n_configs)
+        elif np.isscalar(cfgs):
+            cfgs = [cfgs]
+        else:
+            cfgs = list(cfgs)
+
+        invalid_cfgs = [
+            i for i in cfgs
+            if not 0 <= i < n_configs
+        ]
+
+        if invalid_cfgs:
+            raise IndexError(
+                'Configuration indices outside the valid range: '
+                f'{invalid_cfgs}.'
+            )
+
+        if axes is None:
+            fig, axes = plt.subplots(
+                1,
+                2,
+                figsize=(13, 5),
+                sharex=True,
+            )
+        else:
+            axes = np.asarray(axes)
+            fig = axes[0].figure
+
+        for i in cfgs:
+            row = self.config_table.iloc[i]
+            data_meas = self.data[i]['data']
+
+            acq_indices = np.arange(len(data_meas))
+
+            label = (
+                f'gap = {row["gap"]:.2f} mm, '
+                rf'$y_0$ = {row["y0"]:.2f} mm'
+            )
+
+            color = None
+
+            for bunch, ax in enumerate(axes, start=1):
+                currents = np.asarray([
+                    data_acq[f'b{bunch}_curr']
+                    for data_acq in data_meas
+                ])
+
+                line, = ax.plot(
+                    acq_indices,
+                    currents,
+                    '.-',
+                    color=color,
+                    label=label,
+                )
+
+                # Use the same configuration color in both panels.
+                color = line.get_color()
+
+        for bunch, ax in enumerate(axes, start=1):
+            ax.set_title(f'Bunch {bunch}')
+            ax.set_xlabel('Acquisition index')
+            ax.set_ylabel('Current [mA]')
+            ax.grid(True)
+
+        fig.suptitle('Mean bunch currents per acquisition')
+
+        axes[1].legend(
+            loc='center left',
+            bbox_to_anchor=(1.02, 0.5),
+        )
+
+        return fig, axes
+
     def plot_acquisition_means(
         self,
         cfg=0,
@@ -1328,7 +1426,6 @@ class ImpedanceIVUAnalysis:
         if ax is None:
             fig, ax = plt.subplots(
                 figsize=(10, 5),
-                layout='constrained',
             )
         else:
             fig = ax.figure
@@ -1465,7 +1562,6 @@ class ImpedanceIVUAnalysis:
         if ax is None:
             fig, ax = plt.subplots(
                 figsize=(10, 5),
-                layout='constrained',
             )
         else:
             fig = ax.figure
@@ -1753,6 +1849,7 @@ class ImpedanceIVUAnalysis:
             )
 
         theta = []
+        theta_err_propag = []
         theta_err = []
         model = []
         residual = []
@@ -1797,11 +1894,12 @@ class ImpedanceIVUAnalysis:
             residual_i = delta_i - model_i
 
             if error_i is None:
+                theta_err_propag_i = np.nan
                 theta_err_i = np.nan
                 chi2_i = np.nan
                 reduced_chi2_i = np.nan
             else:
-                theta_err_i = 1.0 / np.sqrt(denominator)
+                theta_err_propag_i = 1.0 / np.sqrt(denominator)
 
                 chi2_i = np.sum((residual_i / error_i) ** 2)
 
@@ -1809,11 +1907,19 @@ class ImpedanceIVUAnalysis:
 
                 if dof_i > 0:
                     reduced_chi2_i = chi2_i / dof_i
+
+                    # Account for the error coming from the lstsqrs, without
+                    # ever reducing the uncertainty propagated from the
+                    # measured orbit uncertainties
+                    theta_err_i = theta_err_propag_i * np.sqrt(
+                        max(1.0, reduced_chi2_i)
+                    )
                 else:
                     reduced_chi2_i = np.nan
 
             theta.append(theta_i)
             theta_err.append(theta_err_i)
+            theta_err_propag.append(theta_err_propag_i)
             model.append(model_i)
             residual.append(residual_i)
             residual_rms.append(np.sqrt(np.mean(residual_i**2)))
@@ -1823,6 +1929,7 @@ class ImpedanceIVUAnalysis:
         theta_fit = {
             'theta': np.asarray(theta),
             'theta_err': np.asarray(theta_err),
+            'theta_err_propag': np.asarray(theta_err_propag),
             'model': model,
             'residual': residual,
             'residual_rms': np.asarray(residual_rms),
@@ -1874,7 +1981,7 @@ class ImpedanceIVUAnalysis:
             gap_values,
             gap,
             rtol=0.0,
-            atol=1e-6,
+            atol=1e-2,
         )
         i_selected = np.where(mask)[0]
 
@@ -1938,25 +2045,31 @@ class ImpedanceIVUAnalysis:
         theta_norm_model = design_matrix @ coefficients
         residual = theta_norm - theta_norm_model
 
-        covariance = np.linalg.pinv(
+        covariance_formal = np.linalg.pinv(
             design_matrix_weighted.T @ design_matrix_weighted
         )
-        coefficients_err = np.sqrt(np.diag(covariance))
-
-        b_err = coefficients_err[0]
-        a_err = coefficients_err[1]
 
         chi2 = np.sum((residual / theta_norm_err) ** 2)
-
         dof = len(y0) - len(coefficients)
 
         if dof > 0:
             reduced_chi2 = chi2 / dof
+            covariance = covariance_formal * max(1.0, reduced_chi2)
         else:
             reduced_chi2 = np.nan
+            covariance = covariance_formal.copy()
+
+        coefficients_err_propag = np.sqrt(np.diag(covariance_formal))
+        coefficients_err = np.sqrt(np.diag(covariance))
+
+        b_err = coefficients_err[0]
+        a_err = coefficients_err[1]
+        b_err_propag = coefficients_err_propag[0]
+        a_err_propag = coefficients_err_propag[1]
 
         kperp = 1e-6 * self.beam_voltage * a
         kperp_err = 1e-6 * self.beam_voltage * a_err
+        kperp_err_propag = 1e-6 * self.beam_voltage * a_err_propag
 
         kperp_fit = {
             'gap': float(gap),
@@ -1973,10 +2086,13 @@ class ImpedanceIVUAnalysis:
             'residual': residual,
             'b': b,
             'b_err': b_err,
+            'b_err_propag': b_err_propag,
             'a': a,
             'a_err': a_err,
+            'a_err_propag': a_err_propag,
             'kperp': kperp,
             'kperp_err': kperp_err,
+            'kperp_err_propag': kperp_err_propag,
             'dof': dof,
             'chi2': chi2,
             'reduced_chi2': reduced_chi2,
@@ -2027,6 +2143,9 @@ class ImpedanceIVUAnalysis:
                     'kperp [V/(pC m)]': fit['kperp'],
                     'kperp error [V/(pC m)]': fit['kperp_err'],
                     'relative error [%]': 100.0 * relative_error,
+                    'kperp error (w/o chi2) [V/(pC m)]': fit[
+                        'kperp_err_propag'
+                    ],
                     'reduced chi2': fit['reduced_chi2'],
                     'dof': fit['dof'],
                     'n_configs': len(fit['config_indices']),
@@ -2063,14 +2182,30 @@ class ImpedanceIVUAnalysis:
         if plane not in ('x', 'y'):
             raise ValueError("plane must be 'x' or 'y'.")
 
-        gap_key = float(gap)
+        gap = float(gap)
 
-        if gap_key not in self.kperp_fits[plane]:
+        matching_gaps = [
+            gap_key
+            for gap_key in self.kperp_fits[plane]
+            if np.isclose(
+                gap_key,
+                gap,
+                rtol=0.0,
+                atol=1e-6,
+            )
+        ]
+
+        if not matching_gaps:
             raise RuntimeError(
                 f'Fit the {plane}-plane kick factor at gap {gap:.3f} mm first.'
             )
 
-        fit = self.kperp_fits[plane][gap_key]
+        if len(matching_gaps) > 1:
+            raise ValueError(
+                f'Multiple kick-factor fits match gap {gap:.6f} mm.'
+            )
+
+        fit = self.kperp_fits[plane][matching_gaps[0]]
 
         y0 = fit['y0']
         theta = fit['theta']
@@ -2080,7 +2215,6 @@ class ImpedanceIVUAnalysis:
         if ax is None:
             fig, ax = plt.subplots(
                 figsize=(8, 5),
-                layout='constrained',
             )
         else:
             fig = ax.figure
@@ -2334,13 +2468,29 @@ class ImpedanceIVUAnalysis:
         else:
             gap = float(row['gap'])
 
-            if gap not in self.kperp_fits[plane]:
+            matching_gaps = [
+                gap_key
+                for gap_key in self.kperp_fits[plane]
+                if np.isclose(
+                    gap_key,
+                    gap,
+                    rtol=0.0,
+                    atol=1e-2,
+                )
+            ]
+
+            if not matching_gaps:
                 raise RuntimeError(
                     f'Fit the {plane}-plane kick factor at gap '
                     f'{gap:.3f} mm first.'
                 )
 
-            fit = self.kperp_fits[plane][gap]
+            if len(matching_gaps) > 1:
+                raise ValueError(
+                    f'Multiple kick-factor fits match gap {gap:.6f} mm.'
+                )
+
+            fit = self.kperp_fits[plane][matching_gaps[0]]
 
             delta_y0 = row['y0'] - row_ref['y0']
 
@@ -2360,7 +2510,6 @@ class ImpedanceIVUAnalysis:
         if ax is None:
             fig, ax = plt.subplots(
                 figsize=(10, 5),
-                layout='constrained',
             )
         else:
             fig = ax.figure
@@ -2456,7 +2605,6 @@ class ImpedanceIVUAnalysis:
         if ax is None:
             fig, ax = plt.subplots(
                 figsize=(8, 5),
-                layout='constrained',
             )
         else:
             fig = ax.figure
